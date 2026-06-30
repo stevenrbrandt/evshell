@@ -33,8 +33,9 @@ class tmpfile:
         if self.is_open:
             self.close()
         with open(self.fname,"r") as fd:
-            return fd.read()
+            data = fd.read()
         os.unlink(self.fname)
+        return data
     def __repr__(self)->str:
         return f"tmp({self.fname},{self.is_open})"
 

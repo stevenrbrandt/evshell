@@ -178,7 +178,7 @@ def unesc(s:str)->str:
     s2 = ""
     i = 0
     while i < len(s):
-        if s[i] == '\\':
+        if s[i] == '\\' and i+1 < len(s):
             s2 += s[i+1]
             i += 2
         else:
@@ -506,6 +506,7 @@ class Case:
     def __init__(self, word:str, active:bool):
         self.word = word
         self.active = active
+        self.matched = False
     def __repr__(self)->str:
         return f"Case('{self.word}',{self.active}"
 
@@ -598,10 +599,12 @@ class shell:
         for fname in funcser:
             self.funcs[fname] = [deserGroup(x) for x in json.loads(funcser[fname])]
 
-        funcs = json.loads(fd.readline())
-        for func in funcs:
-            eval(func)
-            self.pyfuncs[func] = globals()[func]
+        # Python-defined pyfuncs are deliberately NOT restored here. Doing so used to
+        # eval() source text read straight out of the env file, which is an arbitrary
+        # code execution vector if that file's contents are ever attacker-influenced.
+        # Built-in pyfuncs (e.g. "printf") already exist from __init__; ones added via
+        # `pyfrom` must be re-imported by the script that needs them.
+        json.loads(fd.readline())
         self.alias_tab = json.loads(fd.readline())
 
     def err(self, e:Any)->None:
@@ -775,7 +778,7 @@ class shell:
             index += 1
         else:
             start = None
-        if index < len(args) and args[index] in ["-e","-w","r","-x","-f","-d"]:
+        if index < len(args) and args[index] in ["-e","-w","-r","-x","-f","-d"]:
             op = args[index]
             assert index+1 < len(args), f"No file following opertor '{op}'"
             fname = args[index+1]
@@ -823,9 +826,23 @@ class shell:
         return evalresult
 
     def do_case(self, gr:Group)->None:
-        word = self.case_stack[-1].word
-        rpat = re.sub(r'\*','.*',gr.substring()[:-1])+'$'
-        self.case_stack[-1].active = re.match(rpat,word) != None
+        c = self.case_stack[-1]
+        if c.matched:
+            # An earlier clause in this case statement already matched. Bash
+            # semantics are first-match-wins, then stop: don't let a later
+            # clause (e.g. a "*" catch-all) reactivate and run again.
+            c.active = False
+            return
+        # case patterns use glob syntax with '|' separating a list of
+        # alternative patterns: escape everything regex-special first, then
+        # re-expand the glob wildcards '*'/'?' and the '|' pattern-list
+        # separator into their regex equivalents.
+        pat = re.escape(gr.substring()[:-1])
+        rpat = pat.replace(r'\*','.*').replace(r'\?','.').replace(r'\|','|')+'$'
+        is_match = re.match(rpat,c.word) != None
+        c.active = is_match
+        if is_match:
+            c.matched = True
 
     def mkargsFromToken(self, t : Token)->List[str]:
         ls : List[str] = [""]
@@ -1309,7 +1326,8 @@ class shell:
             elif args[0] in ["source", "."]:
                 assert len(args)==2
                 assert gr is not None
-                with self.open_file(args[1],"r",gr.linenum()) as fd:
+                fname = self.allow_read(args[1])
+                with self.open_file(fname,"r",gr.linenum()) as fd:
                     self.run_text(fd.read())
                     return []
             elif args[0] not in ["if","then","else","fi","for","done","case","esac"]:
@@ -1345,19 +1363,27 @@ class shell:
                         if first_line.startswith("#!"):
                             args = re.split(r'\s+',first_line[2:].strip()) + args
                 if args[0] == 'storeenv':
+                    args = self.allow_cmd(args)
                     if len(args) != 2:
                         print(f"Usage: storeenv 'name'")
                     else:
-                        envfile = os.path.join(home, args[1])
+                        name = args[1]
+                        if name in ("", ".", "..") or os.path.basename(name) != name:
+                            raise ShellAccess(f"storeenv: invalid name '{name}'")
+                        envfile = self.allow_write(os.path.join(home, name))
                         with open(envfile, "w") as fd:
                             self.serialize(fd)
                             print(f"Env stored to {envfile}")
                     return []
                 elif args[0] == 'loadenv':
+                    args = self.allow_cmd(args)
                     if len(args) != 2:
                         print(f"Usage: loadenv 'name'")
                     else:
-                        envfile = os.path.join(home, args[1])
+                        name = args[1]
+                        if name in ("", ".", "..") or os.path.basename(name) != name:
+                            raise ShellAccess(f"loadenv: invalid name '{name}'")
+                        envfile = self.allow_read(os.path.join(home, name))
                         with open(envfile, "r") as fd:
                             self.deserialize(fd)
                             print(f"Env loaded from {envfile}")
@@ -1370,17 +1396,18 @@ class shell:
                     self.pyfuncs[funcname] = getattr(module,funcname)
                     return []
                 elif args[0] == 'alias':
+                    args = self.allow_cmd(args)
                     gx = Regex()
                     if len(args)!=2:
                         print(colored("alias requires exactly one argument","red"),file=self.stdout)
                     elif gx.match(r'^(\w+)(?:=(.*)|)', args[1]) != None:
                         lhs = gx.group(1)
-                        if gx.group(2) is None and lhs is not None:
-                            rhs = self.alias_tab.get(lhs,'')
-                            print(f"alias {lhs}='{rhs}'",file=self.stdout)
-                            return []
-                            rhs = gx.group(2)
-                            if rhs is not None:
+                        rhs = gx.group(2)
+                        if lhs is not None:
+                            if rhs is None:
+                                existing = self.alias_tab.get(lhs,'')
+                                print(f"alias {lhs}='{existing}'",file=self.stdout)
+                            else:
                                 self.alias_tab[lhs] = rhs
                     else:
                         print(colored(f"Bad argument to alias '{args[1]}'","red"),file=self.stdout)
